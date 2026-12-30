@@ -414,48 +414,17 @@ local function triggerAutoReconnect(reason, force)
         warn("[MekuFarm] Error/disconnect (" .. tostring(reason) .. "), reconnecting in 4s...")
         task.wait(4)
         rejoinSameServer()
-        task.wait(3)
+        task.wait(4)
         reconnecting = false
     end)
 end
 
 pcall(function()
-    local ev = TeleportService.TeleportFailed
-    if ev and ev.Connect then
-        ev:Connect(function(plr, teleportResult, errMsg)
-            if plr == lp then
-                reconnecting = false
-                triggerAutoReconnect(tostring(teleportResult) .. ": " .. tostring(errMsg))
-            end
-        end)
-    end
-end)
-
-pcall(function()
-    local ev = TeleportService.TeleportFailed
-    if ev and ev.Connect then
-        ev:Connect(function(plr, teleportResult, errMsg)
-            if plr == lp then
-                reconnecting = false
-                triggerAutoReconnect(tostring(teleportResult) .. ": " .. tostring(errMsg))
-            end
-        end)
-    end
-end)
-
-pcall(function()
-    local curErr = GuiService:GetErrorMessage()
-    if curErr and curErr ~= "" then
-        triggerAutoReconnect(curErr)
-    end
-end)
-
-
-TeleportService.TeleportFailed:Connect(function(plr, teleportResult, errMsg)
-    if plr == lp then
-        reconnecting = false
-        triggerAutoReconnect(tostring(teleportResult) .. ": " .. tostring(errMsg))
-    end
+    GuiService.ErrorMessageChanged:Connect(function(msg)
+        if msg and msg ~= "" then
+            triggerAutoReconnect(msg)
+        end
+    end)
 end)
 
 pcall(function()
@@ -1031,4 +1000,4 @@ getgenv().MekuFarm = {
     isRunning = function() return farmOn end,
 }
 
-print("[MekuFarm] Готов (compact UI + auto-reconnect).")
+print("[MekuFarm] Готов.")
