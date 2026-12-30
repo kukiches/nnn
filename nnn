@@ -15,19 +15,77 @@ local GuiService = game:GetService("GuiService")
 local lp = Players.LocalPlayer
 local PlayerGui = lp:WaitForChild("PlayerGui")
 
--- ---------- Auto-run on rejoin (queue_on_teleport) ----------
+-- ---------- Auto-run on rejoin (queue_on_teleport + local fallback) ----------
 local SCRIPT_URL = "https://raw.githubusercontent.com/kukiches/nnn/refs/heads/main/nnn"
+local BACKUP_FILE = "MekuFarm_autoload.lua"
+
 local queueTeleport = queue_on_teleport
     or (syn and syn.queue_on_teleport)
     or (fluxus and fluxus.queue_on_teleport)
+    or queueteleport
+    or queueonteleport
+
+-- Save current script locally if writefile exists (helps when HttpGet fails after rejoin)
+pcall(function()
+    if type(writefile) == "function" and type(debug) == "table" and type(debug.info) == "function" then
+        local src = debug.info(1, "s")
+        -- If running from executor string, try saving via HttpGet once
+        if type(game.HttpGet) == "function" and SCRIPT_URL ~= "" then
+            local ok, body = pcall(function() return game:HttpGet(SCRIPT_URL, true) end)
+            if ok and type(body) == "string" and #body > 100 then
+                writefile(BACKUP_FILE, body)
+            end
+        end
+    end
+end)
+
+local function buildAutoloadPayload()
+    return ([[
+        task.spawn(function()
+            if not game:IsLoaded() then game.Loaded:Wait() end
+            task.wait(2)
+            local url = %q
+            local fileName = %q
+            local loaded = false
+
+            if type(readfile) == "function" and type(isfile) == "function" then
+                pcall(function()
+                    if isfile(fileName) then
+                        local code = readfile(fileName)
+                        local fn = loadstring(code)
+                        if type(fn) == "function" then
+                            fn()
+                            loaded = true
+                        end
+                    end
+                end)
+            end
+
+            if not loaded and type(game.HttpGet) == "function" then
+                for attempt = 1, 4 do
+                    local ok, err = pcall(function()
+                        local src = game:HttpGet(url, true)
+                        local fn = loadstring(src)
+                        assert(type(fn) == "function", "loadstring failed")
+                        fn()
+                        loaded = true
+                    end)
+                    if loaded then break end
+                    warn("[MekuFarm Autoload] Attempt " .. attempt .. " failed:", err)
+                    task.wait(2)
+                end
+            end
+        end)
+    ]]):format(SCRIPT_URL, BACKUP_FILE)
+end
 
 local function armRejoinAutoload()
-    if not queueTeleport then return end
-    if SCRIPT_URL and SCRIPT_URL ~= "" and not string.find(SCRIPT_URL, "PLACEHOLDER", 1, true) then
-        pcall(function()
-            queueTeleport(('pcall(function() loadstring(game:HttpGet("%s", true))() end)'):format(SCRIPT_URL))
-        end)
+    if type(queueTeleport) ~= "function" then
+        warn("[MekuFarm] queue_on_teleport не найден в этом экзекуторе")
+        return
     end
+    local payload = buildAutoloadPayload()
+    pcall(function() queueTeleport(payload) end)
 end
 
 armRejoinAutoload()
