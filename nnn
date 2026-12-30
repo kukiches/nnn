@@ -419,11 +419,33 @@ local function triggerAutoReconnect(reason, force)
     end)
 end
 
-GuiService.ErrorMessageChanged:Connect(function(msg)
-    if msg and msg ~= "" then
-        triggerAutoReconnect(msg)
+pcall(function()
+    GuiService.ErrorMessageChanged:Connect(function(msg)
+        if msg and msg ~= "" then
+            triggerAutoReconnect(msg)
+        end
+    end)
+end)
+
+pcall(function()
+    local ev = TeleportService.TeleportFailed
+    if ev and ev.Connect then
+        ev:Connect(function(plr, teleportResult, errMsg)
+            if plr == lp then
+                reconnecting = false
+                triggerAutoReconnect(tostring(teleportResult) .. ": " .. tostring(errMsg))
+            end
+        end)
     end
 end)
+
+pcall(function()
+    local curErr = GuiService:GetErrorMessage()
+    if curErr and curErr ~= "" then
+        triggerAutoReconnect(curErr)
+    end
+end)
+
 
 TeleportService.TeleportFailed:Connect(function(plr, teleportResult, errMsg)
     if plr == lp then
