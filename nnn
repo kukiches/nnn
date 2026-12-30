@@ -15,7 +15,7 @@ local lp = Players.LocalPlayer
 local PlayerGui = lp:WaitForChild("PlayerGui")
 
 -- ---------- Auto-run on rejoin (queue_on_teleport) ----------
-local SCRIPT_URL = "https://raw.githubusercontent.com/PLACEHOLDER/meku_farm.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/kukiches/nnn/refs/heads/main/nnn"
 local queueTeleport = queue_on_teleport
     or (syn and syn.queue_on_teleport)
     or (fluxus and fluxus.queue_on_teleport)
