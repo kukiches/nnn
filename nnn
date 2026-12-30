@@ -420,11 +420,15 @@ local function triggerAutoReconnect(reason, force)
 end
 
 pcall(function()
-    GuiService.ErrorMessageChanged:Connect(function(msg)
-        if msg and msg ~= "" then
-            triggerAutoReconnect(msg)
-        end
-    end)
+    local ev = TeleportService.TeleportFailed
+    if ev and ev.Connect then
+        ev:Connect(function(plr, teleportResult, errMsg)
+            if plr == lp then
+                reconnecting = false
+                triggerAutoReconnect(tostring(teleportResult) .. ": " .. tostring(errMsg))
+            end
+        end)
+    end
 end)
 
 pcall(function()
