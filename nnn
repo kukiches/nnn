@@ -25,15 +25,17 @@ local function armRejoinAutoload()
     if not queueTeleport then return end
     if SCRIPT_URL and SCRIPT_URL ~= "" and not string.find(SCRIPT_URL, "PLACEHOLDER", 1, true) then
         pcall(function()
-            queueTeleport(('loadstring(game:HttpGet("%s", true))()'):format(SCRIPT_URL))
+            queueTeleport(('pcall(function() loadstring(game:HttpGet("%s", true))() end)'):format(SCRIPT_URL))
         end)
     end
 end
 
 armRejoinAutoload()
 
--- Duplicate protection
-if getgenv().MekuFarmLoaded then return end
+-- Duplicate protection (reset if UI was destroyed)
+if getgenv().MekuFarmLoaded and PlayerGui:FindFirstChild("MekuFarmCompactUI") then
+    return
+end
 getgenv().MekuFarmLoaded = true
 
 -- ---------- Persistence ----------
