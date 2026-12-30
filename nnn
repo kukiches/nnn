@@ -1,5 +1,5 @@
 --[[
-  Meku Farm (compact UI, same-server rejoin + queue_on_teleport auto-run)
+  Meku Farm (compact UI, same-server rejoin, auto-reconnect on errors, queue_on_teleport)
 --]]
 
 local Players = game:GetService("Players")
@@ -10,12 +10,13 @@ local CollectionService = game:GetService("CollectionService")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 
 local lp = Players.LocalPlayer
 local PlayerGui = lp:WaitForChild("PlayerGui")
 
 -- ---------- Auto-run on rejoin (queue_on_teleport) ----------
-local SCRIPT_URL = "https://raw.githubusercontent.com/kukiches/nnn/refs/heads/main/nnn"
+local SCRIPT_URL = "https://raw.githubusercontent.com/PLACEHOLDER/meku_farm.lua"
 local queueTeleport = queue_on_teleport
     or (syn and syn.queue_on_teleport)
     or (fluxus and fluxus.queue_on_teleport)
@@ -98,6 +99,7 @@ local farmDown = getToggle("farm_down", false)
 local avoidMurder = getToggle("avoid_murder", false)
 local autoKill = getToggle("auto_kill", false)
 local autoReset = getToggle("auto_reset", false)
+local autoReconnect = getToggle("auto_reconnect", true)
 local tpAfter = getDropdown("tp_after", "None")
 local farmSpeed = getSlider("farm_speed", 23)
 
@@ -386,6 +388,7 @@ local function resetFarm()
     FARM_HOLD = false
 end
 
+-- ---------- Same-server rejoin + Auto-reconnect on errors ----------
 local function rejoinSameServer()
     armRejoinAutoload()
     local ok, err = pcall(function()
@@ -399,6 +402,42 @@ local function rejoinSameServer()
         warn("[MekuFarm] Rejoin error:", err)
     end
 end
+
+local reconnecting = false
+local function triggerAutoReconnect(reason, force)
+    if not autoReconnect and not force then return end
+    if reconnecting then return end
+    reconnecting = true
+    armRejoinAutoload()
+
+    task.spawn(function()
+        warn("[MekuFarm] Error/disconnect (" .. tostring(reason) .. "), reconnecting in 4s...")
+        task.wait(4)
+        rejoinSameServer()
+        task.wait(3)
+        reconnecting = false
+    end)
+end
+
+GuiService.ErrorMessageChanged:Connect(function(msg)
+    if msg and msg ~= "" then
+        triggerAutoReconnect(msg)
+    end
+end)
+
+TeleportService.TeleportFailed:Connect(function(plr, teleportResult, errMsg)
+    if plr == lp then
+        reconnecting = false
+        triggerAutoReconnect(tostring(teleportResult) .. ": " .. tostring(errMsg))
+    end
+end)
+
+pcall(function()
+    local curErr = GuiService:GetErrorMessage()
+    if curErr and curErr ~= "" then
+        triggerAutoReconnect(curErr)
+    end
+end)
 
 task.spawn(function()
     local ok, remote = pcall(function()
@@ -573,7 +612,6 @@ gui.IgnoreGuiInset = true
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = PlayerGui
 
--- Small toggle button in top-left corner
 local miniBtn = Instance.new("TextButton")
 miniBtn.Name = "MiniToggle"
 miniBtn.Size = UDim2.fromOffset(68, 30)
@@ -587,10 +625,9 @@ miniBtn.AutoButtonColor = true
 miniBtn.Parent = gui
 addCorner(miniBtn, 8)
 
--- Compact main window
 local win = Instance.new("Frame")
 win.Name = "MainWindow"
-win.Size = UDim2.fromScale(0.42, 0.68)
+win.Size = UDim2.fromScale(0.42, 0.72)
 win.Position = UDim2.fromScale(0.5, 0.5)
 win.AnchorPoint = Vector2.new(0.5, 0.5)
 win.BackgroundColor3 = Theme.bg
@@ -602,10 +639,9 @@ addStroke(win, Theme.border, 1)
 
 local sizeConstraint = Instance.new("UISizeConstraint")
 sizeConstraint.MinSize = Vector2.new(260, 240)
-sizeConstraint.MaxSize = Vector2.new(380, 500)
+sizeConstraint.MaxSize = Vector2.new(380, 520)
 sizeConstraint.Parent = win
 
--- Top bar
 local topBar = Instance.new("Frame")
 topBar.Size = UDim2.new(1, 0, 0, 34)
 topBar.BackgroundColor3 = Theme.card
@@ -634,7 +670,6 @@ closeBtn.Font = Enum.Font.GothamBold
 closeBtn.Parent = topBar
 addCorner(closeBtn, 6)
 
--- Drag window by top bar
 do
     local dragging = false
     local dragStart, startPos
@@ -664,7 +699,6 @@ do
     end)
 end
 
--- Scroll container
 local scroll = Instance.new("ScrollingFrame")
 scroll.Size = UDim2.new(1, 0, 1, -34)
 scroll.Position = UDim2.fromOffset(0, 34)
@@ -942,8 +976,12 @@ local setTpUI = createCycleButton(gExtra, "TP After", { "None", "Map", "Lobby", 
 end, 3)
 
 local gServer = makeGroup("СЕРВЕР И СБРОС", 3)
-createActionButton(gServer, "Rejoin (тот же сервер)", true, rejoinSameServer, 1)
-createActionButton(gServer, "Сбросить прогресс", false, resetFarm, 2)
+local setReconnectUI = createToggle(gServer, "Auto Reconnect", autoReconnect, function(v)
+    autoReconnect = v
+    setToggle("auto_reconnect", v)
+end, 1)
+createActionButton(gServer, "Rejoin (тот же сервер)", true, rejoinSameServer, 2)
+createActionButton(gServer, "Сбросить прогресс", false, resetFarm, 3)
 
 closeBtn.Activated:Connect(function()
     win.Visible = false
@@ -959,6 +997,7 @@ getgenv().MekuFarm = {
     setReset = function(v) autoReset = v; setToggle("auto_reset", v); setResetUI(v) end,
     setDown = function(v) farmDown = v; setToggle("farm_down", v); setDownUI(v) end,
     setAvoid = function(v) avoidMurder = v; setToggle("avoid_murder", v); setAvoidUI(v) end,
+    setReconnect = function(v) autoReconnect = v; setToggle("auto_reconnect", v); setReconnectUI(v) end,
     setTP = function(v) tpAfter = v; setDropdown("tp_after", v); setTpUI(v) end,
     setSpeed = function(v) farmSpeed = v; setSlider("farm_speed", v); setSpeedUI(v) end,
     rejoin = rejoinSameServer,
@@ -966,4 +1005,4 @@ getgenv().MekuFarm = {
     isRunning = function() return farmOn end,
 }
 
-print("[MekuFarm] Compact UI готов.")
+print("[MekuFarm] Готов (compact UI + auto-reconnect).")
