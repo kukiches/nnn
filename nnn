@@ -1,0 +1,969 @@
+--[[
+  Meku Farm (compact UI, same-server rejoin + queue_on_teleport auto-run)
+--]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+local PlayerGui = lp:WaitForChild("PlayerGui")
+
+-- ---------- Auto-run on rejoin (queue_on_teleport) ----------
+local SCRIPT_URL = "https://raw.githubusercontent.com/PLACEHOLDER/meku_farm.lua"
+local queueTeleport = queue_on_teleport
+    or (syn and syn.queue_on_teleport)
+    or (fluxus and fluxus.queue_on_teleport)
+
+local function armRejoinAutoload()
+    if not queueTeleport then return end
+    if SCRIPT_URL and SCRIPT_URL ~= "" and not string.find(SCRIPT_URL, "PLACEHOLDER", 1, true) then
+        pcall(function()
+            queueTeleport(('loadstring(game:HttpGet("%s", true))()'):format(SCRIPT_URL))
+        end)
+    end
+end
+
+armRejoinAutoload()
+
+-- Duplicate protection
+if getgenv().MekuFarmLoaded then return end
+getgenv().MekuFarmLoaded = true
+
+-- ---------- Persistence ----------
+local SAVE_FILE = "MekuFarm.json"
+
+local function saveState(tbl)
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(tbl) end)
+    if ok and type(writefile) == "function" then
+        pcall(function() writefile(SAVE_FILE, encoded) end)
+    end
+end
+
+local function loadState()
+    if type(readfile) ~= "function" then return {} end
+    local ok, raw = pcall(function() return readfile(SAVE_FILE) end)
+    if not ok or type(raw) ~= "string" then return {} end
+    local ok2, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+    if ok2 and type(decoded) == "table" then return decoded end
+    return {}
+end
+
+local STATE = loadState()
+
+local function getToggle(key, def)
+    local v = STATE.toggles and STATE.toggles[key]
+    if v == nil then return def == true end
+    return v == true
+end
+
+local function setToggle(key, val)
+    STATE.toggles = STATE.toggles or {}
+    STATE.toggles[key] = (val == true)
+    saveState(STATE)
+end
+
+local function getSlider(key, def)
+    local v = STATE.sliders and STATE.sliders[key]
+    if type(v) == "number" then return v end
+    return def
+end
+
+local function setSlider(key, val)
+    STATE.sliders = STATE.sliders or {}
+    STATE.sliders[key] = val
+    saveState(STATE)
+end
+
+local function getDropdown(key, def)
+    local v = STATE.dropdowns and STATE.dropdowns[key]
+    if type(v) == "string" then return v end
+    return def
+end
+
+local function setDropdown(key, val)
+    STATE.dropdowns = STATE.dropdowns or {}
+    STATE.dropdowns[key] = val
+    saveState(STATE)
+end
+
+-- ---------- State variables ----------
+local farmOn = getToggle("farm_on", false)
+local farmDown = getToggle("farm_down", false)
+local avoidMurder = getToggle("avoid_murder", false)
+local autoKill = getToggle("auto_kill", false)
+local autoReset = getToggle("auto_reset", false)
+local tpAfter = getDropdown("tp_after", "None")
+local farmSpeed = getSlider("farm_speed", 23)
+
+local collectedIds = {}
+local collectedCount = 0
+local coinsDone = false
+local farmTarget = nil
+local noclipCache = {}
+local wasDown = false
+local downRefY = nil
+local lastTouch = 0
+local FARM_HOLD = false
+local DOWN_DEPTH = 14
+local DOWN_RISE_XZ = 4
+local AVOID_DIST = 40
+local RISE_SAFE_DIST = 20
+
+-- ---------- Helpers ----------
+local function hrp()
+    local c = lp.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function humanoid()
+    local c = lp.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function findKnife()
+    local c = lp.Character
+    if c then
+        local k = c:FindFirstChild("Knife")
+        if k and k:IsA("Tool") then return k end
+        for _, ch in ipairs(c:GetChildren()) do
+            if ch:IsA("Tool") and (ch:FindFirstChild("KnifeStabbed", true) or ch:FindFirstChild("HandleTouched", true)) then
+                return ch
+            end
+        end
+    end
+    local bp = lp:FindFirstChildOfClass("Backpack")
+    if bp then
+        local k = bp:FindFirstChild("Knife")
+        if k and k:IsA("Tool") then return k end
+        local toys = bp:FindFirstChild("Toys")
+        if toys then
+            for _, ch in ipairs(toys:GetChildren()) do
+                if ch:IsA("Tool") and (ch:FindFirstChild("KnifeStabbed", true) or ch:FindFirstChild("HandleTouched", true)) then
+                    return ch
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function stabTarget(knife, part)
+    local root = hrp()
+    if not knife or not part or not root then return end
+    local events = knife:FindFirstChild("Events")
+    local stabbed = (events and events:FindFirstChild("KnifeStabbed")) or knife:FindFirstChild("KnifeStabbed", true)
+    local touched = (events and events:FindFirstChild("HandleTouched")) or knife:FindFirstChild("HandleTouched", true)
+    local handle = knife:FindFirstChild("Handle", true)
+    if handle and type(firetouchinterest) == "function" then
+        pcall(firetouchinterest, root, handle, 0)
+        pcall(firetouchinterest, root, handle, 1)
+    end
+    if touched and touched:IsA("RemoteEvent") then
+        pcall(function() touched:FireServer(root) end)
+    end
+    if stabbed and stabbed:IsA("RemoteEvent") then
+        pcall(function() stabbed:FireServer() end)
+    end
+end
+
+-- ---------- Round data ----------
+local roundMod = nil
+local function getRoundData()
+    if not roundMod then
+        local ok, m = pcall(function()
+            return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("CurrentRoundClient"))
+        end)
+        if ok and type(m) == "table" then roundMod = m end
+    end
+    return roundMod and roundMod.PlayerData
+end
+
+local function canFarm()
+    local h = humanoid()
+    if not h or h.Health <= 0 then return false end
+    local d = getRoundData()
+    if type(d) == "table" then
+        local me = d[lp.Name]
+        if not me or not me.Role or me.Dead then return false end
+    end
+    return true
+end
+
+local function murdererRoot()
+    local d = getRoundData()
+    if type(d) ~= "table" then return nil end
+    for name, info in pairs(d) do
+        if type(info) == "table" and info.Role == "Murderer" and not info.Dead and name ~= lp.Name then
+            local pl = Players:FindFirstChild(name)
+            local ch = pl and pl.Character
+            local root = ch and ch:FindFirstChild("HumanoidRootPart")
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if root and (not hum or hum.Health > 0) then return root end
+        end
+    end
+    return nil
+end
+
+-- ---------- Coin farm ----------
+local upParams = RaycastParams.new()
+upParams.FilterType = Enum.RaycastFilterType.Exclude
+upParams.IgnoreWater = true
+
+local function setNoclip(on)
+    local c = lp.Character
+    local h = humanoid()
+    if on then
+        if not c then return end
+        if h then pcall(function() h.PlatformStand = true end) end
+        for _, p in ipairs(c:GetDescendants()) do
+            if p:IsA("BasePart") and p.CanCollide then
+                if noclipCache[p] == nil then noclipCache[p] = p.CanCollide end
+                p.CanCollide = false
+            end
+        end
+    else
+        if h then pcall(function() h.PlatformStand = false end) end
+        for p, v in pairs(noclipCache) do
+            if p and p.Parent then pcall(function() p.CanCollide = v end) end
+        end
+        noclipCache = {}
+    end
+end
+
+local function returnToSurface()
+    local r = hrp()
+    if not r then return end
+    upParams.FilterDescendantsInstances = { lp.Character }
+    local res = Workspace:Raycast(r.Position, Vector3.new(0, 400, 0), upParams)
+    local y = res and (res.Position.Y + 5) or (downRefY and downRefY + 5 or nil)
+    if not y then return end
+    pcall(function()
+        r.CFrame = CFrame.new(r.Position.X, y, r.Position.Z)
+        r.AssemblyLinearVelocity = Vector3.zero
+        r.AssemblyAngularVelocity = Vector3.zero
+    end)
+end
+
+local function farmRelease()
+    if wasDown then
+        wasDown = false
+        returnToSurface()
+    end
+    setNoclip(false)
+end
+
+local function flatDist(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function nearestCoin(pos, list)
+    local best, bd = nil, math.huge
+    for _, v in ipairs(list) do
+        local d = (v.Position - pos).Magnitude
+        if d < bd then bd = d; best = v end
+    end
+    return best
+end
+
+local function pickCoin(pos, list, mpos)
+    if not (avoidMurder and mpos) then return nearestCoin(pos, list) end
+    local safe, sd = nil, math.huge
+    local far, fd = nil, -1
+    for _, v in ipairs(list) do
+        local md = flatDist(v.Position, mpos)
+        if md > fd then fd = md; far = v end
+        if md >= AVOID_DIST then
+            local d = (v.Position - pos).Magnitude
+            if d < sd then sd = d; safe = v end
+        end
+    end
+    if safe then return safe end
+    if far and fd >= AVOID_DIST * 0.6 then return far end
+    return nil
+end
+
+local function coinAvailable(v)
+    return v and v.Parent and v:IsA("BasePart") and not v:GetAttribute("Collected") and not v:GetAttribute("Delete")
+end
+
+local function fireTouch(coin)
+    if type(firetouchinterest) ~= "function" then return end
+    if not coin or not coin.Parent then return end
+    local now = os.clock()
+    if now - lastTouch < 0.05 then return end
+    lastTouch = now
+    local r = hrp()
+    if not r then return end
+    local list = {}
+    local seen = {}
+    local function add(p)
+        if p and not seen[p] and p:IsA("BasePart") and p:FindFirstChildOfClass("TouchTransmitter") then
+            seen[p] = true
+            list[#list + 1] = p
+        end
+    end
+    add(coin)
+    for _, v in ipairs(coin:GetChildren()) do add(v) end
+    local par = coin.Parent
+    if par then
+        if par:IsA("BasePart") then add(par) end
+        for _, v in ipairs(par:GetChildren()) do add(v) end
+    end
+    if #list == 0 then list[1] = coin end
+    for _, p in ipairs(list) do
+        pcall(firetouchinterest, r, p, 0)
+        pcall(firetouchinterest, r, p, 1)
+    end
+end
+
+local function avoidSteer(cur, dest, mpos)
+    if not (avoidMurder and mpos) then return dest end
+    local dm = flatDist(cur, mpos)
+    if dm >= AVOID_DIST then return dest end
+    local away = Vector3.new(cur.X - mpos.X, 0, cur.Z - mpos.Z)
+    if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+    away = away.Unit
+    local want = Vector3.new(dest.X - cur.X, 0, dest.Z - cur.Z)
+    local mag = want.Magnitude
+    if mag < 0.1 then return dest end
+    local weight = 1 + (1 - dm / AVOID_DIST) * 2
+    local blend = (want.Unit + away * weight)
+    if blend.Magnitude < 0.1 then blend = away else blend = blend.Unit end
+    local np = cur + blend * mag
+    return Vector3.new(np.X, dest.Y, np.Z)
+end
+
+local function farmMove(r, dest, dt)
+    local dir = dest - r.Position
+    local dist = dir.Magnitude
+    local np = dest
+    if dist > 0.1 then
+        np = r.Position + dir.Unit * math.min(farmSpeed * dt, dist)
+    end
+    local cf = CFrame.new(np)
+    if farmDown then
+        cf = cf * CFrame.Angles(-math.pi * 0.5, 0, 0)
+        wasDown = true
+    end
+    pcall(function()
+        r.CFrame = cf
+        r.AssemblyLinearVelocity = Vector3.zero
+        r.AssemblyAngularVelocity = Vector3.zero
+    end)
+end
+
+local function tpAfterFarm()
+    local keyword
+    if tpAfter == "Map" then keyword = "spawn" end
+    if tpAfter == "Lobby" then keyword = "lobby" end
+    if tpAfter == "Secret" then keyword = "secret" end
+    if not keyword then return false end
+    local r = hrp()
+    if not r then return false end
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if (obj:IsA("BasePart") or obj:IsA("Model")) and string.find(string.lower(obj.Name), keyword, 1, true) then
+            local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart")
+            if part then
+                pcall(function() r.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 0)) end)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function resetFarm()
+    collectedIds = {}
+    collectedCount = 0
+    coinsDone = false
+    farmTarget = nil
+    FARM_HOLD = false
+end
+
+local function rejoinSameServer()
+    armRejoinAutoload()
+    local ok, err = pcall(function()
+        if game.JobId and game.JobId ~= "" then
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, lp)
+        else
+            TeleportService:Teleport(game.PlaceId, lp)
+        end
+    end)
+    if not ok then
+        warn("[MekuFarm] Rejoin error:", err)
+    end
+end
+
+task.spawn(function()
+    local ok, remote = pcall(function()
+        return ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Gameplay"):WaitForChild("CoinsStarted", 15)
+    end)
+    if ok and remote then
+        remote.OnClientEvent:Connect(resetFarm)
+    end
+end)
+
+lp.CharacterAdded:Connect(function()
+    resetFarm()
+    farmRelease()
+end)
+
+-- ---------- Main farm loop ----------
+RunService.Stepped:Connect(function(_, dt)
+    if not farmOn then
+        if noclipCache and next(noclipCache) then farmRelease() end
+        return
+    end
+    if not canFarm() then
+        farmTarget = nil
+        wasDown = false
+        setNoclip(false)
+        return
+    end
+    local r = hrp()
+    if not r then return end
+
+    local list = {}
+    for _, v in ipairs(CollectionService:GetTagged("CoinVisual")) do
+        if v and v.Parent and v:IsA("BasePart") then
+            if v:GetAttribute("Collected") then
+                local id = v:GetAttribute("CoinID")
+                if id and not collectedIds[id] then
+                    collectedIds[id] = true
+                    collectedCount = collectedCount + 1
+                end
+            elseif not v:GetAttribute("Delete") then
+                list[#list + 1] = v
+            end
+        end
+    end
+
+    local function finish()
+        farmTarget = nil
+        farmRelease()
+        if not coinsDone then
+            coinsDone = true
+            FARM_HOLD = false
+            if tpAfter ~= "None" then
+                task.spawn(function()
+                    task.wait(0.4)
+                    pcall(tpAfterFarm)
+                end)
+            end
+            if autoReset then
+                local h = humanoid()
+                if h then pcall(function() h.Health = 0 end) end
+            end
+        end
+    end
+
+    if coinsDone then
+        finish()
+        return
+    end
+
+    if #list > 0 then
+        local mhrp = avoidMurder and murdererRoot() or nil
+        local mpos = mhrp and mhrp.Position or nil
+
+        if not (farmTarget and farmTarget.Parent and coinAvailable(farmTarget)) then
+            farmTarget = pickCoin(r.Position, list, mpos)
+        end
+
+        if farmTarget then
+            setNoclip(true)
+            local cpos = farmTarget.Position
+            downRefY = cpos.Y
+            local dest = cpos
+
+            if farmDown then
+                local xz = flatDist(r.Position, cpos)
+                local safeToRise = (not mpos) or flatDist(r.Position, mpos) > RISE_SAFE_DIST
+                if xz <= DOWN_RISE_XZ and safeToRise then
+                    dest = cpos
+                    fireTouch(farmTarget)
+                else
+                    dest = Vector3.new(cpos.X, cpos.Y - DOWN_DEPTH, cpos.Z)
+                end
+            elseif (cpos - r.Position).Magnitude <= 6 then
+                fireTouch(farmTarget)
+            end
+
+            dest = avoidSteer(r.Position, dest, mpos)
+            farmMove(r, dest, dt)
+        elseif mpos then
+            setNoclip(true)
+            local away = Vector3.new(r.Position.X - mpos.X, 0, r.Position.Z - mpos.Z)
+            if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+            away = away.Unit
+            local y = r.Position.Y
+            if farmDown and downRefY then y = downRefY - DOWN_DEPTH end
+            farmMove(r, r.Position + away * 40 + Vector3.new(0, y - r.Position.Y, 0), dt)
+        end
+    else
+        farmTarget = nil
+        farmRelease()
+    end
+end)
+
+-- Auto kill loop
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if not (farmOn and autoKill) then continue end
+        if FARM_HOLD or not coinsDone then continue end
+        if not hrp() then continue end
+        local knife = findKnife()
+        if knife then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= lp then
+                    local tc = plr.Character
+                    local hum = tc and tc:FindFirstChildOfClass("Humanoid")
+                    local part = tc and (tc:FindFirstChild("HumanoidRootPart") or tc:FindFirstChild("Head"))
+                    if hum and hum.Health > 0 and part then
+                        stabTarget(knife, part)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ---------- Compact UI (no overflow, mobile + PC safe) ----------
+pcall(function()
+    local old = PlayerGui:FindFirstChild("MekuFarmCompactUI")
+    if old then old:Destroy() end
+end)
+
+local Theme = {
+    bg = Color3.fromRGB(16, 17, 22),
+    card = Color3.fromRGB(25, 27, 35),
+    item = Color3.fromRGB(34, 37, 48),
+    accent = Color3.fromRGB(82, 152, 255),
+    text = Color3.fromRGB(238, 240, 246),
+    muted = Color3.fromRGB(150, 156, 172),
+    border = Color3.fromRGB(52, 57, 74),
+    off = Color3.fromRGB(50, 54, 68),
+}
+
+local function addCorner(inst, px)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, px)
+    c.Parent = inst
+end
+
+local function addStroke(inst, color, th)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Theme.border
+    s.Thickness = th or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = inst
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MekuFarmCompactUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = PlayerGui
+
+-- Small toggle button in top-left corner
+local miniBtn = Instance.new("TextButton")
+miniBtn.Name = "MiniToggle"
+miniBtn.Size = UDim2.fromOffset(68, 30)
+miniBtn.Position = UDim2.fromOffset(12, 12)
+miniBtn.BackgroundColor3 = Theme.accent
+miniBtn.Text = "Meku"
+miniBtn.TextColor3 = Color3.new(1, 1, 1)
+miniBtn.TextSize = 14
+miniBtn.Font = Enum.Font.GothamBold
+miniBtn.AutoButtonColor = true
+miniBtn.Parent = gui
+addCorner(miniBtn, 8)
+
+-- Compact main window
+local win = Instance.new("Frame")
+win.Name = "MainWindow"
+win.Size = UDim2.fromScale(0.42, 0.68)
+win.Position = UDim2.fromScale(0.5, 0.5)
+win.AnchorPoint = Vector2.new(0.5, 0.5)
+win.BackgroundColor3 = Theme.bg
+win.BorderSizePixel = 0
+win.ClipsDescendants = true
+win.Parent = gui
+addCorner(win, 10)
+addStroke(win, Theme.border, 1)
+
+local sizeConstraint = Instance.new("UISizeConstraint")
+sizeConstraint.MinSize = Vector2.new(260, 240)
+sizeConstraint.MaxSize = Vector2.new(380, 500)
+sizeConstraint.Parent = win
+
+-- Top bar
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 34)
+topBar.BackgroundColor3 = Theme.card
+topBar.BorderSizePixel = 0
+topBar.Parent = win
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(1, -70, 1, 0)
+titleLbl.Position = UDim2.fromOffset(10, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "MEKU"
+titleLbl.TextColor3 = Theme.text
+titleLbl.TextSize = 14
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = topBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(24, 24)
+closeBtn.Position = UDim2.new(1, -30, 0.5, -12)
+closeBtn.BackgroundColor3 = Theme.item
+closeBtn.Text = "x"
+closeBtn.TextColor3 = Theme.text
+closeBtn.TextSize = 13
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.Parent = topBar
+addCorner(closeBtn, 6)
+
+-- Drag window by top bar
+do
+    local dragging = false
+    local dragStart, startPos
+    topBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = win.Position
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.TouchMovement then
+            local delta = input.Position - dragStart
+            win.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+-- Scroll container
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, 0, 1, -34)
+scroll.Position = UDim2.fromOffset(0, 34)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 3
+scroll.ScrollBarImageColor3 = Theme.accent
+scroll.CanvasSize = UDim2.fromOffset(0, 0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.Parent = win
+
+local mainLayout = Instance.new("UIListLayout")
+mainLayout.Padding = UDim.new(0, 6)
+mainLayout.SortOrder = Enum.SortOrder.LayoutOrder
+mainLayout.Parent = scroll
+
+local mainPad = Instance.new("UIPadding")
+mainPad.PaddingTop = UDim.new(0, 8)
+mainPad.PaddingBottom = UDim.new(0, 8)
+mainPad.PaddingLeft = UDim.new(0, 8)
+mainPad.PaddingRight = UDim.new(0, 8)
+mainPad.Parent = scroll
+
+local function makeGroup(titleText, order)
+    local box = Instance.new("Frame")
+    box.Size = UDim2.new(1, 0, 0, 0)
+    box.AutomaticSize = Enum.AutomaticSize.Y
+    box.BackgroundColor3 = Theme.card
+    box.BorderSizePixel = 0
+    box.LayoutOrder = order or 1
+    box.Parent = scroll
+    addCorner(box, 8)
+    addStroke(box, Theme.border, 1)
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 6)
+    pad.PaddingBottom = UDim.new(0, 6)
+    pad.PaddingLeft = UDim.new(0, 8)
+    pad.PaddingRight = UDim.new(0, 8)
+    pad.Parent = box
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 5)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = box
+
+    local hdr = Instance.new("TextLabel")
+    hdr.Size = UDim2.new(1, 0, 0, 16)
+    hdr.BackgroundTransparency = 1
+    hdr.Text = titleText
+    hdr.TextColor3 = Theme.muted
+    hdr.TextSize = 11
+    hdr.Font = Enum.Font.GothamBold
+    hdr.TextXAlignment = Enum.TextXAlignment.Left
+    hdr.LayoutOrder = 0
+    hdr.Parent = box
+
+    return box
+end
+
+local function createToggle(parent, label, initial, onChanged, order)
+    local state = initial == true
+
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, 0, 0, 30)
+    row.BackgroundColor3 = Theme.item
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.LayoutOrder = order or 1
+    row.Parent = parent
+    addCorner(row, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -54, 1, 0)
+    lbl.Position = UDim2.fromOffset(8, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = Theme.text
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.Parent = row
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.fromOffset(38, 20)
+    pill.Position = UDim2.new(1, -46, 0.5, -10)
+    pill.BackgroundColor3 = state and Theme.accent or Theme.off
+    pill.Parent = row
+    addCorner(pill, 10)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(14, 14)
+    knob.Position = state and UDim2.new(1, -17, 0.5, -7) or UDim2.fromOffset(3, 3)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.Parent = pill
+    addCorner(knob, 7)
+
+    local function apply(val)
+        state = val == true
+        pill.BackgroundColor3 = state and Theme.accent or Theme.off
+        knob.Position = state and UDim2.new(1, -17, 0.5, -7) or UDim2.fromOffset(3, 3)
+        if onChanged then onChanged(state) end
+    end
+
+    row.Activated:Connect(function()
+        apply(not state)
+    end)
+
+    return apply
+end
+
+local function createSlider(parent, label, minV, maxV, initial, onChanged, order)
+    local val = math.clamp(initial, minV, maxV)
+    local dragging = false
+
+    local wrap = Instance.new("Frame")
+    wrap.Size = UDim2.new(1, 0, 0, 38)
+    wrap.BackgroundColor3 = Theme.item
+    wrap.BorderSizePixel = 0
+    wrap.LayoutOrder = order or 1
+    wrap.Parent = parent
+    addCorner(wrap, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -16, 0, 16)
+    lbl.Position = UDim2.fromOffset(8, 2)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = string.format("%s: %d", label, math.floor(val + 0.5))
+    lbl.TextColor3 = Theme.text
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = wrap
+
+    local barBg = Instance.new("Frame")
+    barBg.Size = UDim2.new(1, -16, 0, 8)
+    barBg.Position = UDim2.new(0, 8, 1, -14)
+    barBg.BackgroundColor3 = Theme.off
+    barBg.BorderSizePixel = 0
+    barBg.Parent = wrap
+    addCorner(barBg, 4)
+
+    local ratio = (val - minV) / math.max(1, (maxV - minV))
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(ratio, 0, 1, 0)
+    fill.BackgroundColor3 = Theme.accent
+    fill.BorderSizePixel = 0
+    fill.Parent = barBg
+    addCorner(fill, 4)
+
+    local function updateFromX(x)
+        local rel = math.clamp((x - barBg.AbsolutePosition.X) / math.max(1, barBg.AbsoluteSize.X), 0, 1)
+        val = math.floor((minV + rel * (maxV - minV)) + 0.5)
+        local r = (val - minV) / math.max(1, (maxV - minV))
+        fill.Size = UDim2.new(r, 0, 1, 0)
+        lbl.Text = string.format("%s: %d", label, val)
+        if onChanged then onChanged(val) end
+    end
+
+    barBg.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            updateFromX(input.Position.X)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.TouchMovement then
+            updateFromX(input.Position.X)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    return function(newVal)
+        val = math.clamp(newVal, minV, maxV)
+        local r = (val - minV) / math.max(1, (maxV - minV))
+        fill.Size = UDim2.new(r, 0, 1, 0)
+        lbl.Text = string.format("%s: %d", label, val)
+        if onChanged then onChanged(val) end
+    end
+end
+
+local function createCycleButton(parent, label, options, initial, onChanged, order)
+    local idx = 1
+    for i, opt in ipairs(options) do
+        if opt == initial then idx = i; break end
+    end
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 30)
+    btn.BackgroundColor3 = Theme.item
+    btn.Text = label .. ": " .. options[idx]
+    btn.TextColor3 = Theme.text
+    btn.TextSize = 12
+    btn.Font = Enum.Font.GothamMedium
+    btn.AutoButtonColor = true
+    btn.LayoutOrder = order or 1
+    btn.Parent = parent
+    addCorner(btn, 6)
+
+    btn.Activated:Connect(function()
+        idx = (idx % #options) + 1
+        btn.Text = label .. ": " .. options[idx]
+        if onChanged then onChanged(options[idx]) end
+    end)
+
+    return function(optVal)
+        for i, opt in ipairs(options) do
+            if opt == optVal then
+                idx = i
+                btn.Text = label .. ": " .. options[idx]
+                if onChanged then onChanged(options[idx]) end
+                break
+            end
+        end
+    end
+end
+
+local function createActionButton(parent, label, accentBg, callback, order)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 30)
+    btn.BackgroundColor3 = accentBg and Theme.accent or Theme.item
+    btn.Text = label
+    btn.TextColor3 = accentBg and Color3.new(1, 1, 1) or Theme.text
+    btn.TextSize = 12
+    btn.Font = Enum.Font.GothamBold
+    btn.AutoButtonColor = true
+    btn.LayoutOrder = order or 1
+    btn.Parent = parent
+    addCorner(btn, 6)
+
+    btn.Activated:Connect(function()
+        if callback then callback() end
+    end)
+    return btn
+end
+
+-- ---------- Build compact groups ----------
+local gFarm = makeGroup("ФАРМ", 1)
+local setFarmUI = createToggle(gFarm, "Auto Farm", farmOn, function(v)
+    farmOn = v
+    setToggle("farm_on", v)
+    if not v then farmRelease() end
+end, 1)
+local setDownUI = createToggle(gFarm, "Down Mode", farmDown, function(v)
+    farmDown = v
+    setToggle("farm_down", v)
+end, 2)
+local setAvoidUI = createToggle(gFarm, "Avoid Murderer", avoidMurder, function(v)
+    avoidMurder = v
+    setToggle("avoid_murder", v)
+end, 3)
+local setSpeedUI = createSlider(gFarm, "Speed", 10, 60, farmSpeed, function(v)
+    farmSpeed = v
+    setSlider("farm_speed", v)
+end, 4)
+
+local gExtra = makeGroup("ПОСЛЕ ФАРМА", 2)
+local setKillUI = createToggle(gExtra, "Auto Kill", autoKill, function(v)
+    autoKill = v
+    setToggle("auto_kill", v)
+end, 1)
+local setResetUI = createToggle(gExtra, "Auto Reset", autoReset, function(v)
+    autoReset = v
+    setToggle("auto_reset", v)
+end, 2)
+local setTpUI = createCycleButton(gExtra, "TP After", { "None", "Map", "Lobby", "Secret" }, tpAfter, function(v)
+    tpAfter = v
+    setDropdown("tp_after", v)
+end, 3)
+
+local gServer = makeGroup("СЕРВЕР И СБРОС", 3)
+createActionButton(gServer, "Rejoin (тот же сервер)", true, rejoinSameServer, 1)
+createActionButton(gServer, "Сбросить прогресс", false, resetFarm, 2)
+
+closeBtn.Activated:Connect(function()
+    win.Visible = false
+end)
+miniBtn.Activated:Connect(function()
+    win.Visible = not win.Visible
+end)
+
+-- ---------- Expose API ----------
+getgenv().MekuFarm = {
+    setFarm = function(v) farmOn = v; setToggle("farm_on", v); setFarmUI(v) end,
+    setKill = function(v) autoKill = v; setToggle("auto_kill", v); setKillUI(v) end,
+    setReset = function(v) autoReset = v; setToggle("auto_reset", v); setResetUI(v) end,
+    setDown = function(v) farmDown = v; setToggle("farm_down", v); setDownUI(v) end,
+    setAvoid = function(v) avoidMurder = v; setToggle("avoid_murder", v); setAvoidUI(v) end,
+    setTP = function(v) tpAfter = v; setDropdown("tp_after", v); setTpUI(v) end,
+    setSpeed = function(v) farmSpeed = v; setSlider("farm_speed", v); setSpeedUI(v) end,
+    rejoin = rejoinSameServer,
+    reset = resetFarm,
+    isRunning = function() return farmOn end,
+}
+
+print("[MekuFarm] Compact UI готов.")
